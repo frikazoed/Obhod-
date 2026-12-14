@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Обход</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+<style>
+html,body{margin:0;height:100%;font:15px system-ui,sans-serif}
+#map{position:absolute;inset:0}
+.top,.bot{position:absolute;left:8px;right:8px;z-index:2;background:#fffe;border-radius:14px;padding:8px 10px;box-shadow:0 2px 10px #0003}
+.top{top:calc(8px + env(safe-area-inset-top,0px))}
+.bot{bottom:calc(8px + env(safe-area-inset-bottom,0px))}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+select,button{font:inherit;padding:8px 12px;border-radius:10px;border:1px solid #bbb;background:#fff}
+button.go{background:#1d2b2a;color:#fff;border:0;font-weight:600}
+button.go.on{background:#d33}
+#score{font-size:13px;color:#444;margin-top:6px}
+#msg{font-size:13px;color:#444;margin-bottom:6px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="top">
+  <div class="row">
+    <select id="team"></select>
+    <button id="new">+ Команда</button>
+    <button id="demo">Демо: тапы</button>
+  </div>
+  <div id="score"></div>
+</div>
+<div class="bot">
+  <div id="msg">Нажми «Старт» и иди. Вернись к началу маршрута, чтобы замкнуть петлю.</div>
+  <div class="row"><button class="go" id="go">Старт</button><button id="reset">Сбросить всё</button></div>
+</div>
+<script>
+const COLORS = ['#f2542d','#1b7f9e','#8e5bd0','#e0a100','#2e9e5b','#d2438a'];
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } };
+let teams = load('obhod.teams', [{n:'Лисы',c:COLORS[0]},{n:'Волны',c:COLORS[1]}]);
+let terr  = load('obhod.terr', {});
+let me    = load('obhod.me', 0);
+const save = () => { localStorage.setItem('obhod.teams', JSON.stringify(teams)); localStorage.setItem('obhod.terr', JSON.stringify(terr)); localStorage.setItem('obhod.me', me) };
+
+let path = [], walking = false, watchId = null, demo = false;
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+
+const map = new maplibregl.Map({
+  container: 'map', center: [37.62, 55.75], zoom: 15,
+  style: { version: 8,
+    sources: { osm: { type: 'raster', tileSize: 256, attribution: '© OpenStreetMap',
+      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'] } },
+    layers: [{ id: 'osm', type: 'raster', source: 'osm' }] }
+});
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+const you = new maplibregl.GeolocateControl({ trackUserLocation: true, positionOptions: { enableHighAccuracy: true } });
+map.addControl(you);
+
+map.on('load', () => {
+  map.addSource('terr', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.addLayer({ id: 'terr-fill', type: 'fill', source: 'terr', paint: { 'fill-color': ['get','color'], 'fill-opacity': 0.45 } });
+  map.addLayer({ id: 'terr-line', type: 'line', source: 'terr', paint: { 'line-color': ['get','color'], 'line-width': 2 } });
+  map.addSource('track', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.addLayer({ id: 'track', type: 'line', source: 'track', paint: { 'line-color': '#111', 'line-width': 4, 'line-dasharray': [2, 1] } });
+  redraw(); ui();
+  navigator.geolocation?.getCurrentPosition(p => map.jumpTo({ center: [p.coords.longitude, p.coords.latitude] }), () => {});
+});
+
+function redraw() {
+  const feats = Object.entries(terr).filter(([, f]) => f).map(([i, f]) => ({ ...f, properties: { color: teams[i]?.c || '#888' } }));
+  map.getSource('terr')?.setData({ type: 'FeatureCollection', features: feats });
+  const t = path.length > 1 ? [turf.lineString(path)] : [];
+  map.getSource('track')?.setData({ type: 'FeatureCollection', features: t });
+}
+
+function ui() {
+  $('team').innerHTML = teams.map((t, i) => `<option value="${i}" ${i === me ? 'selected' : ''}>${t.n}</option>`).join('');
+  $('team').style.borderColor = teams[me].c; $('team').style.borderWidth = '3px';
+  $('score').textContent = teams.map((t, i) => `${t.n}: ${terr[i] ? (turf.area(terr[i]) / 1e6).toFixed(3) : '0.000'} км²`).join('  ·  ');
+  $('go').textContent = walking ? 'Стоп' : 'Старт'; $('go').classList.toggle('on', walking);
+  $('demo').style.background = demo ? '#ffe9a8' : '#fff';
+}
+
+function capture(ring) {
+  const poly = turf.polygon([[...ring, ring[0]]]);
+  const m2 = turf.area(poly);
+  if (m2 < 400) { say('Петля слишком маленькая. Пройди побольше.'); return; }
+  for (const k of Object.keys(terr)) {
+    if (+k === me || !terr[k]) continue;
+    try { terr[k] = turf.difference(terr[k], poly); } catch (e) { console.warn(e) }
+  }
+  try { terr[me] = terr[me] ? turf.union(terr[me], poly) : poly; } catch (e) { terr[me] = poly; }
+  save(); say(`Захвачено ${Math.round(m2)} м² для «${teams[me].n}».`);
+}
+
+function addPoint(lng, lat) {
+  const p = [lng, lat];
+  const last = path[path.length - 1];
+  if (last && turf.distance(last, p) * 1000 > (demo ? 1e6 : 60)) return;
+  if (last && turf.distance(last, p) * 1000 < 3) return;
+  path.push(p);
+  if (path.length >= 8) {
+    for (let i = 0; i < path.length - 6; i++) {
+      if (turf.distance(path[i], p) * 1000 < (demo ? 25 : 20)) {
+        capture(path.slice(i)); path = []; redraw(); ui(); return;
+      }
+    }
+  }
+  redraw();
+}
+
+function start() {
+  walking = true; path = [];
+  if (!demo) {
+    if (!navigator.geolocation) { say('Нет GPS. Включи «Демо: тапы» и тапай по карте.'); walking = false; return; }
+    watchId = navigator.geolocation.watchPosition(
+      p => { if (p.coords.accuracy < 40) addPoint(p.coords.longitude, p.coords.latitude) },
+      e => say('GPS: ' + e.message), { enableHighAccuracy: true, maximumAge: 1000 });
+    you.trigger();
+  }
+  say(demo ? 'Тапай по карте, имитируя шаги. Замкни петлю.' : 'Идём. Замкни петлю, вернувшись к началу.');
+  ui();
+}
+function stop() {
+  walking = false; if (watchId != null) navigator.geolocation.clearWatch(watchId); watchId = null;
+  if (path.length) say('Маршрут не замкнут, захвата нет.'); path = []; redraw(); ui();
+}
+
+$('go').onclick = () => walking ? stop() : start();
+$('demo').onclick = () => { demo = !demo; ui() };
+map.on('click', e => { if (walking && demo) addPoint(e.lngLat.lng, e.lngLat.lat) });
+$('team').onchange = e => { me = +e.target.value; save(); ui() };
+$('new').onclick = () => {
+  const n = prompt('Название команды:'); if (!n) return;
+  teams.push({ n: n.slice(0, 16), c: COLORS[teams.length % COLORS.length] }); me = teams.length - 1; save(); ui();
+};
+$('reset').onclick = () => { if (confirm('Стереть все территории и команды?')) { localStorage.clear(); location.reload() } };
+</script>
+</body>
+</html>
